@@ -1862,10 +1862,12 @@ void ExtensionSet::GrowCapacity(size_t minimum_new_capacity) {
     return;
   }
 
-  auto new_flat_capacity = flat_capacity_;
+  size_t new_flat_capacity = flat_capacity_;
+  // kbfr fork: A large merge only needs the first capacity that selects LargeMap.
   do {
     new_flat_capacity = new_flat_capacity == 0 ? 1 : new_flat_capacity * 4;
-  } while (new_flat_capacity < minimum_new_capacity);
+  } while (new_flat_capacity <= kMaximumFlatCapacity &&
+           new_flat_capacity < minimum_new_capacity);
 
   const KeyValue* begin = flat_begin();
   const KeyValue* end = flat_end();
@@ -1884,7 +1886,7 @@ void ExtensionSet::GrowCapacity(size_t minimum_new_capacity) {
   if (arena_ == nullptr) {
     DeleteFlatMap(begin, flat_capacity_);
   }
-  flat_capacity_ = new_flat_capacity;
+  flat_capacity_ = static_cast<uint16>(new_flat_capacity);
   map_ = new_map;
   if (is_large()) {
     flat_size_ = 0;
