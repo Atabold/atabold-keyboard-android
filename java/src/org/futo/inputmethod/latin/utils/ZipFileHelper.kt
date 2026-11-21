@@ -38,23 +38,27 @@ object ZipFileHelper {
         }
     }
 
+    // kbfr fork: keep extraction target validation testable without opening a ZIP or writing files.
+    internal fun checkedExtractionTarget(canonicalOutputDir: File, entryName: String): File {
+        val outputFile = File(canonicalOutputDir, entryName).canonicalFile
+        val outputPath = outputFile.path
+        if (!outputPath.startsWith(canonicalOutputDir.path + File.separator) && outputPath != canonicalOutputDir.path) {
+            throw SecurityException("Entry is outside of the target directory: $entryName")
+        }
+        return outputFile
+    }
+
     fun extract(file: File, outputDir: File) {
         require(file.isFile) { "ZIP file must be a regular file" }
         require(outputDir.mkdirs() || outputDir.isDirectory) { "Cannot create output directory" }
 
         val canonicalOutputDir = outputDir.canonicalFile
-        val outputDirPathWithSeparator = canonicalOutputDir.path + File.separator
 
         file.inputStream().buffered().use { fis ->
             ZipInputStream(fis).use { zipIn ->
                 var entry = zipIn.nextEntry
                 while (entry != null) {
-                    val outputFile = File(outputDir, entry.name).canonicalFile
-
-                    val outputPath = outputFile.path
-                    if (!outputPath.startsWith(outputDirPathWithSeparator) && outputPath != canonicalOutputDir.path) {
-                        throw SecurityException("Entry is outside of the target directory: ${entry.name}")
-                    }
+                    val outputFile = checkedExtractionTarget(canonicalOutputDir, entry.name)
 
                     if (entry.isDirectory) {
                         outputFile.mkdirs()
