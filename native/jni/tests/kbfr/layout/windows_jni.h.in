@@ -1,0 +1,10 @@
+#pragma once
+
+// MSVC does not accept the NDK visibility attribute on JNI_OnLoad/Unload.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define __attribute__(attribute)
+#endif
+#include "@ANDROID_JNI_HEADER@"
+#if defined(_MSC_VER) && !defined(__clang__)
+#undef __attribute__
+#endif

@@ -112,6 +112,15 @@ void ProximityInfoState::initInputParams(const int pointerId, const float maxPoi
                 &mSampledLengthCache, &mSampledInputIndice);
     }
 
+    // kbfr fork: an unrepresentable cache makes this pointer unused. Discard its saved
+    // indices so the next update cannot reuse rows that were never calculated.
+    if (ProximityInfoStateUtils::distanceCacheRowOffset(mSampledInputSize, mKeyCount)
+            > mSampledNormalizedSquaredLengthCache.max_size()) {
+        mSampledInputSize = 0;
+        mSampledInputIndice.clear();
+        mIsContinuousSuggestionPossible = false;
+    }
+
     if (mSampledInputSize > 0 && isGeometric) {
         mAverageSpeed = ProximityInfoStateUtils::refreshSpeedRates(inputSize, xCoordinates,
                 yCoordinates, times, lastSavedInputSize, mSampledInputSize, &mSampledInputXs,
@@ -170,7 +179,9 @@ float ProximityInfoState::getPointToKeyLength(
         const int inputIndex, const int codePoint) const {
     const int keyId = mProximityInfo->getKeyIndexOf(codePoint);
     if (keyId != NOT_AN_INDEX) {
-        const int index = inputIndex * mProximityInfo->getKeyCount() + keyId;
+        // kbfr fork: use the same row stride as cache allocation.
+        const size_t index = ProximityInfoStateUtils::distanceCacheRowOffset(inputIndex,
+                mProximityInfo->getKeyCount()) + keyId;
         return std::min(mSampledNormalizedSquaredLengthCache[index], mMaxPointToKeyLength);
     }
     if (CharUtils::isIntentionalOmissionCodePoint(codePoint)) {

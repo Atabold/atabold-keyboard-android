@@ -32,6 +32,11 @@ class ProximityInfoStateUtils {
     typedef std::unordered_map<int, float> NearKeysDistanceMap;
     typedef std::bitset<MAX_KEY_COUNT_IN_A_KEYBOARD> NearKeycodesSet;
 
+    // kbfr fork: the product of two nonnegative Android ints fits even on 32-bit hosts.
+    static constexpr uint64_t distanceCacheRowOffset(const int row, const int keyCount) {
+        return static_cast<uint64_t>(row) * keyCount;
+    }
+
     static int trimLastTwoTouchPoints(std::vector<int> *sampledInputXs,
             std::vector<int> *sampledInputYs, std::vector<int> *sampledInputTimes,
             std::vector<int> *sampledLengthCache, std::vector<int> *sampledInputIndice);
