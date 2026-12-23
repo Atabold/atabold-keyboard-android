@@ -51,17 +51,15 @@ class ZipFileHelperTest {
     }
 
     @Test
-    fun validationRejectsASiblingWithTheSameNamePrefix() {
-        val shared = temp.newFolder("shared").canonicalFile
-        val neighbor = temp.newFolder("shared-backup").canonicalFile
-        val marker = neighbor.resolve("marker")
-        marker.writeText("original")
+    fun rejectsAFileEntryForTheExistingRoot() {
+        val shared = temp.newFolder("shared")
+        val file = archive("." to byteArrayOf())
 
         assertThrows(SecurityException::class.java) {
-            ZipFileHelper.checkedExtractionTarget(shared, marker.relativeTo(shared).path)
+            ZipFileHelper.extract(file, shared)
         }
 
-        assertEquals("original", marker.readText())
-        assertEquals(listOf("marker"), neighbor.listFiles()!!.map { it.name })
+        assertTrue(shared.isDirectory)
+        assertTrue(shared.listFiles()!!.isEmpty())
     }
 }
