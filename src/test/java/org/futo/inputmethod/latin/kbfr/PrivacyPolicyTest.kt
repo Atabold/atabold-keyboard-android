@@ -20,6 +20,17 @@ class PrivacyPolicyTest {
     }
 
     @Test
+    fun messagingSocialAndGeminiUseTheWholeField() {
+        for (pkg in listOf(
+            "com.tencent.mm", "jp.naver.line.android", "com.kakao.talk", "com.zing.zalo",
+            "com.facebook.lite", "com.google.android.youtube", "tv.twitch.android.app",
+            "com.sina.weibo", "com.xingin.xhs", "com.google.android.apps.bard",
+        )) {
+            assertEquals(pkg, InputContextPolicy(true, true, false, false, null), evaluate(pkg))
+        }
+    }
+
+    @Test
     fun selectionOnlyInEmailAndDocumentApps() {
         for (pkg in listOf("com.google.android.gm", "ch.protonmail.android", "com.google.android.apps.docs.editors.docs", "md.obsidian")) {
             assertTrue(pkg, evaluate(pkg).selectionEnabled)

@@ -96,8 +96,7 @@ class RecognizerView(
         bluetoothAvailable = false,
         bluetoothActive = false,
         setBluetooth = { },
-        deviceName = "",
-        bluetoothPreferredByUser = false
+        deviceName = "" // kbfr fork: the view only shows the active route.
     ))
 
     @Composable

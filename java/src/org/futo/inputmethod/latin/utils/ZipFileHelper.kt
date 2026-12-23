@@ -43,28 +43,24 @@ object ZipFileHelper {
         require(outputDir.mkdirs() || outputDir.isDirectory) { "Cannot create output directory" }
 
         val canonicalOutputDir = outputDir.canonicalFile
-        val outputDirPathWithSeparator = canonicalOutputDir.path + File.separator
+        val outputDirPrefix = canonicalOutputDir.path + File.separator
 
         file.inputStream().buffered().use { fis ->
             ZipInputStream(fis).use { zipIn ->
                 var entry = zipIn.nextEntry
                 while (entry != null) {
-                    val outputFile = File(outputDir, entry.name).canonicalFile
-
-                    val outputPath = outputFile.path
-                    if (!outputPath.startsWith(outputDirPathWithSeparator) && outputPath != canonicalOutputDir.path) {
-                        throw SecurityException("Entry is outside of the target directory: ${entry.name}")
-                    }
-
-                    if (entry.isDirectory) {
-                        outputFile.mkdirs()
-                    } else {
-                        // Ensure parent directory exists for file entries
-                        outputFile.parentFile?.mkdirs()
-
-                        outputFile.outputStream().use { fos ->
-                            zipIn.copyTo(fos)
+                    val outputFile = File(canonicalOutputDir, entry.name).canonicalFile
+                    if (outputFile.path.startsWith(outputDirPrefix)) {
+                        if (entry.isDirectory) {
+                            outputFile.mkdirs()
+                        } else {
+                            outputFile.parentFile?.mkdirs()
+                            outputFile.outputStream().use { fos ->
+                                zipIn.copyTo(fos)
+                            }
                         }
+                    } else if (!entry.isDirectory || outputFile != canonicalOutputDir) {
+                        throw SecurityException("Entry is outside of the target directory: ${entry.name}")
                     }
 
                     zipIn.closeEntry()

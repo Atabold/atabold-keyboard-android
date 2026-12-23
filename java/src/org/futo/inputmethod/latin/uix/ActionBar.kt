@@ -1674,7 +1674,6 @@ fun PreviewActionBarWithQuickClip(colorScheme: ThemeOption = DefaultDarkScheme) 
                     QuickClipItem(QuickClipKind.FullString, "Hello world, this is a full string.", 0),
                 ),
                 image = "content://example".toUri(),
-                validUntil = Long.MAX_VALUE,
                 imageMimeTypes = listOf(),
                 isSensitive = true
             ),

@@ -40,6 +40,7 @@ import org.futo.inputmethod.engine.general.mozcUserProfileDir
 import org.futo.inputmethod.latin.R
 import org.futo.inputmethod.latin.utils.readAllBytesCompat
 import org.futo.inputmethod.latin.uix.PreferenceUtils.getDefaultSharedPreferences
+import org.futo.inputmethod.latin.uix.actions.clipboard.ClipboardEntry
 import org.futo.inputmethod.latin.uix.actions.clipboard.ClipboardFileName
 import org.futo.inputmethod.latin.uix.actions.clipboard.ClipboardHistoryManager.Companion.onClipboardImportedFlow
 import org.futo.inputmethod.latin.uix.actions.clipboard.clipboardDir
@@ -226,14 +227,6 @@ object SettingsExporter {
             zipOut.closeEntry()
         }
 
-        // Collect clipboard
-        val clipboardFile = context.clipboardFile
-        if (clipboardFile.exists()) {
-            zipOut.putNextEntry(ZipEntry(clipboardFileName))
-            clipboardFile.inputStream().use { it.copyTo(zipOut) }
-            zipOut.closeEntry()
-        }
-
         // Collect resources
         context.getExternalFilesDir(null)?.listFiles()?.filter { it.isFile }?.forEach { resourceFile ->
             // if includeHeavyResources, then only include this if its not a .dict
@@ -268,15 +261,6 @@ object SettingsExporter {
             }
         }
 
-        // Collect clipboard files
-        context.clipboardDir.listFiles()?.forEach { clipboardFile ->
-            assert(!clipboardFile.isDirectory)
-            val entry = ZipEntry("clipboard/${clipboardFile.name}")
-            zipOut.putNextEntry(entry)
-            clipboardFile.inputStream().use { it.copyTo(zipOut) }
-            zipOut.closeEntry()
-        }
-
         // Collect mozc (Japanese user typing history, etc)
         mozcUserProfileDir(context).listFiles()?.forEach { subfile ->
             assert(!subfile.isDirectory)
@@ -306,6 +290,13 @@ object SettingsExporter {
     }
 
     private fun String.splitSlash(): String = split("/", limit = 2)[1]
+
+    // kbfr fork: resource imports must stay in their directory, outside local clipboard pin storage.
+    private fun File.resolveImportedFile(name: String): File {
+        val target = File(this, name).canonicalFile
+        require(target.path.startsWith(canonicalPath + File.separator)) { "Invalid settings archive path" }
+        return target
+    }
 
     suspend fun loadSettings(
         context: Context,
@@ -370,50 +361,44 @@ object SettingsExporter {
                 }
 
                 entry.name == clipboardFileName -> {
-                    clipboardFile.outputStream().use {
-                        zipIn.copyTo(it)
+                    // kbfr fork: legacy text is read into RAM and the manager clears imported pin flags.
+                    try {
+                        val clips = Json.decodeFromString<List<ClipboardEntry>>(zipIn.readAllBytesCompat().decodeToString())
+                        onClipboardImportedFlow.emit(clips)
+                    } catch (_: IllegalArgumentException) {
+                        // JSON errors may contain the imported clipboard text.
                     }
-
-                    onClipboardImportedFlow.emit(clipboardFile)
                 }
 
                 entry.name.startsWith("ext/") -> {
-                    File(extFilesDir, entry.name.splitSlash()).outputStream().use {
+                    extFilesDir.resolveImportedFile(entry.name.splitSlash()).outputStream().use {
                         zipIn.copyTo(it)
                     }
                 }
 
                 entry.name.startsWith("transformers/") -> {
-                    File(transformersDir, entry.name.splitSlash()).outputStream().use {
+                    transformersDir.resolveImportedFile(entry.name.splitSlash()).outputStream().use {
                         zipIn.copyTo(it)
                     }
                 }
 
                 entry.name.startsWith("userdict/") -> {
                     val names = entry.name.split("/")
-                    assert(names.size == 3)
+                    require(names.size == 3) { "Invalid settings archive path" }
 
                     val subdirName = names[1]
                     val fileName = names[2]
 
-                    val subdir = File(context.filesDir, subdirName)
+                    val subdir = context.filesDir.resolveImportedFile(subdirName)
                     subdir.mkdirs()
 
-                    File(subdir, fileName).outputStream().use {
+                    subdir.resolveImportedFile(fileName).outputStream().use {
                         zipIn.copyTo(it)
                     }
                 }
 
-                entry.name.startsWith("clipboard/") -> {
-                    val relDir = entry.name.splitSlash()
-                    assert(!relDir.contains('/'))
-
-                    val clipboardDir = context.clipboardDir
-                    clipboardDir.mkdirs()
-                    File(clipboardDir, relDir).outputStream().use {
-                        zipIn.copyTo(it)
-                    }
-                }
+                // kbfr fork: clipboard history only supports text.
+                entry.name.startsWith("clipboard/") -> {}
 
 
                 entry.name.startsWith("mozc/") -> {
@@ -423,7 +408,7 @@ object SettingsExporter {
 
                     val userProfileDir = mozcUserProfileDir(context)
                     userProfileDir.mkdirs()
-                    File(userProfileDir, relDir).outputStream().use {
+                    userProfileDir.resolveImportedFile(relDir).outputStream().use {
                         zipIn.copyTo(it)
                     }
                 }
@@ -432,7 +417,7 @@ object SettingsExporter {
                     val relDir = entry.name.splitSlash()
                     val rimeDir = ChineseIME.getRimeDir(context)
 
-                    val targetFile = File(rimeDir, relDir)
+                    val targetFile = rimeDir.resolveImportedFile(relDir)
                     targetFile.parentFile!!.mkdirs()
 
                     targetFile.outputStream().use {
@@ -443,7 +428,7 @@ object SettingsExporter {
                 entry.name.startsWith("themes/") -> {
                     themesDir.mkdirs()
 
-                    File(themesDir, entry.name.splitSlash()).outputStream().use {
+                    themesDir.resolveImportedFile(entry.name.splitSlash()).outputStream().use {
                         zipIn.copyTo(it)
                     }
                 }

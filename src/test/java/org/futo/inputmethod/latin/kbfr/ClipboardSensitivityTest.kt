@@ -16,6 +16,27 @@ class ClipboardSensitivityTest {
     }
 
     @Test
+    fun otpCodesInsideVerificationMessages() {
+        for (text in listOf(
+            "Il tuo codice di verifica è 482931",
+            "Your verification code is 482931. Do not share it.",
+            "Votre code de vérification : 482931",
+            "Tu código de verificación es 482931",
+            "Dein Bestätigungscode lautet: 482931",
+        )) {
+            assertTrue(text, ClipboardSensitivity.looksSensitive(text))
+        }
+        for (text in listOf(
+            "Il numero dell'ordine è 482931",
+            "Il tuo codice di verifica è 48293",
+            "Il tuo codice di verifica è 482931000",
+            "Verification code: 482931ABC",
+        )) {
+            assertFalse(text, ClipboardSensitivity.looksSensitive(text))
+        }
+    }
+
+    @Test
     fun randomLookingSecrets() {
         for (secret in listOf(
             "sk-proj-abc123DEF456ghi",

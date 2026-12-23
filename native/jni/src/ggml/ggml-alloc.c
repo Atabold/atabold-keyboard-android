@@ -375,9 +375,6 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     if (galloc->hash_values != NULL) {
         free(galloc->hash_values);
     }
-    if (galloc->hash_allocs != NULL) {
-        free(galloc->hash_allocs);
-    }
     if (galloc->parse_seq != NULL) {
         free(galloc->parse_seq);
     }
@@ -635,25 +632,31 @@ static void ggml_tallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     }
 }
 
+// kbfr fork: both entry points use the same owned value buffer.
+static void ggml_gallocr_reset_hash_values(ggml_gallocr_t galloc, size_t size) {
+    if (galloc->hash_values_size < size) {
+        struct hash_node * values = realloc(galloc->hash_values, size * sizeof(*values));
+        GGML_ASSERT(values != NULL);
+        galloc->hash_values = values;
+        galloc->hash_values_size = size;
+    }
+    memset(galloc->hash_values, 0, size * sizeof(*galloc->hash_values));
+}
+
 size_t ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, ggml_tallocr_t talloc, struct ggml_cgraph * graph) {
     size_t hash_size = graph->visited_hash_table.size;
 
     // check if the hash table is initialized and large enough
     if (galloc->hash_set.size < hash_size) {
-        if (galloc->hash_set.keys != NULL) {
-            free(galloc->hash_set.keys);
-        }
-        if (galloc->hash_values != NULL) {
-            free(galloc->hash_values);
-        }
-        galloc->hash_set.keys = malloc(sizeof(struct ggml_tensor *) * hash_size);
+        struct ggml_tensor ** keys = realloc(galloc->hash_set.keys, hash_size * sizeof(*keys));
+        GGML_ASSERT(keys != NULL);
+        galloc->hash_set.keys = keys;
         galloc->hash_set.size = hash_size;
-        galloc->hash_values = malloc(sizeof(struct hash_node) * hash_size);
     }
 
-    // reset hash table
-    memset(galloc->hash_set.keys, 0, sizeof(struct ggml_tensor *) * hash_size);
-    memset(galloc->hash_values,   0, sizeof(struct hash_node) * hash_size);
+    // kbfr fork: probing uses the full retained table, even for a smaller graph.
+    memset(galloc->hash_set.keys, 0, galloc->hash_set.size * sizeof(*galloc->hash_set.keys));
+    ggml_gallocr_reset_hash_values(galloc, galloc->hash_set.size);
 
     galloc->talloc = talloc;
     ggml_tallocr_alloc_graph_impl(galloc, graph);
@@ -669,31 +672,13 @@ void ggml_gallocr_alloc_graph_n(ggml_gallocr_t galloc, struct ggml_cgraph * grap
 
     GGML_ASSERT(hash_size >= (size_t)(graph->n_nodes + graph->n_leafs));
 
-    galloc->talloc = NULL;
+    ggml_gallocr_reset_hash_values(galloc, hash_size);
 
-    // alloc hash_values if needed
-    if (galloc->hash_values == NULL || galloc->hash_values_size < hash_size) {
-        free(galloc->hash_values);
-        galloc->hash_values      = malloc(sizeof(struct hash_node) * hash_size);
-        galloc->hash_values_size = hash_size;
-    }
-
-    // free hash_set.keys if needed
-    if (galloc->hash_set.keys != NULL) {
-        free(galloc->hash_set.keys);
-    }
-    galloc->hash_set = hash_set;
-
-    // reset hash values
-    memset(galloc->hash_values, 0, sizeof(struct hash_node) * hash_size);
-
-    galloc->hash_allocs = hash_node_talloc;
-
-    ggml_tallocr_alloc_graph_impl(galloc, graph);
-
-    // remove unowned resources
-    galloc->hash_set.keys = NULL;
-    galloc->hash_allocs = NULL;
+    // kbfr fork: keep caller-owned tables in a call-local copy.
+    struct ggml_gallocr call = *galloc;
+    call.hash_set = hash_set;
+    call.hash_allocs = hash_node_talloc;
+    ggml_tallocr_alloc_graph_impl(&call, graph);
 }
 
 // legacy API wrapper

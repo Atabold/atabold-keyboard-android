@@ -191,10 +191,11 @@ namespace latinime {
         const std::vector<int> *const sampledInputYs,
         std::vector<float> *sampledNormalizedSquaredLengthCache) {
     const int keyCount = proximityInfo->getKeyCount();
-    sampledNormalizedSquaredLengthCache->resize(sampledInputSize * keyCount);
+    // kbfr fork: initInputParams checked the complete row count against max_size().
+    sampledNormalizedSquaredLengthCache->resize(distanceCacheRowOffset(sampledInputSize, keyCount));
     for (int i = lastSavedInputSize; i < sampledInputSize; ++i) {
         for (int k = 0; k < keyCount; ++k) {
-            const int index = i * keyCount + k;
+            const size_t index = distanceCacheRowOffset(i, keyCount) + k;
             const int x = (*sampledInputXs)[i];
             const int y = (*sampledInputYs)[i];
             const float normalizedSquaredDistance =
@@ -600,7 +601,8 @@ namespace latinime {
         const std::vector<float> *const sampledNormalizedSquaredLengthCache, const int keyCount,
         const int inputIndex, const int keyId) {
     if (keyId != NOT_AN_INDEX) {
-        const int index = inputIndex * keyCount + keyId;
+        // kbfr fork: use the same row stride as cache allocation.
+        const size_t index = distanceCacheRowOffset(inputIndex, keyCount) + keyId;
         return std::min((*sampledNormalizedSquaredLengthCache)[index], maxPointToKeyLength);
     }
     // If the char is not a key on the keyboard then return the max length.
