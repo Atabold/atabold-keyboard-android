@@ -490,7 +490,7 @@ class AudioRecognizer(
             bluetoothAvailable = bluetoothInfo.first || isBluetoothAvailable(),
             bluetoothActive = bluetoothInfo.first,
             deviceName = bluetoothInfo.second,
-            bluetoothPreferredByUser = settings.recordingConfiguration.preferBluetoothMic,
+            // kbfr fork: the preference controls recording, the UI shows the actual route.
             setBluetooth = {
                 listener.recordingStarted(createRecorderAndJob(it))
             }

@@ -156,6 +156,8 @@
     <string name="kbfr_confirm_always">Sempre</string>
     <string name="kbfr_confirm_above">Sopra un numero di caratteri</string>
     <string name="kbfr_confirm_above_title">Conferma sopra (caratteri)</string>
+    <string name="kbfr_clipboard_pins_tip">Il testo fissato resta su questo dispositivo dopo il riavvio della tastiera o del telefono. Rimuovi il pin o elimina l’elemento per cancellare la copia salvata.</string>
+    <string name="kbfr_clipboard_pins_io_error">La tastiera non ha potuto caricare o salvare il testo fissato. Riprova o cancella la cronologia degli appunti.</string>
     <string name="kbfr_sensitive_clips_fixed">Gli elementi sensibili (password, codici) sono mascherati e cancellati dopo 60 secondi. Valore fisso.</string>
 
     <string name="kbfr_action_format">Formatta</string>

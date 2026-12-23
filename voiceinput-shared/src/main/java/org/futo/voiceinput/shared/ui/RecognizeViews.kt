@@ -63,7 +63,6 @@ import org.futo.voiceinput.shared.ui.theme.Typography
 data class MicrophoneDeviceState(
     val bluetoothAvailable: Boolean,
     val bluetoothActive: Boolean,
-    val bluetoothPreferredByUser: Boolean,
     val setBluetooth: (Boolean) -> Unit,
     val deviceName: String
 )
@@ -116,11 +115,10 @@ private fun FakeToast(modifier: Modifier, message: String?) {
 
 @Composable
 private fun BoxScope.BluetoothToggleIcon(device: MutableState<MicrophoneDeviceState>? = null) {
+    // kbfr fork: announce an active Bluetooth mic only. A saved preference can outlive the headset.
     FakeToast(modifier = Modifier.align(Alignment.BottomCenter).offset(y = (-16).dp),
         message = if(device?.value?.bluetoothActive == true) {
             stringResource(R.string.using_bluetooth_mic, device.value.deviceName)
-        } else if(device?.value?.bluetoothAvailable == true || device?.value?.bluetoothPreferredByUser == true) {
-            stringResource(R.string.using_built_in_mic, device.value.deviceName)
         } else {
             null
         }

@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import androidx.compose.foundation.clickable
@@ -24,11 +25,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment.Companion.CenterVertically
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.painter.Painter
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -40,11 +39,15 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import org.futo.inputmethod.accessibility.AccessibilityUtils
 import org.futo.inputmethod.latin.R
 import org.futo.inputmethod.latin.common.Constants
-import org.futo.inputmethod.latin.kbfr.ClipboardSensitivity
+import org.futo.inputmethod.latin.kbfr.ClipboardExpiry
 import org.futo.inputmethod.latin.kbfr.KbfrState
+import org.futo.inputmethod.latin.kbfr.SensitiveClipboard
+import org.futo.inputmethod.latin.kbfr.clipboardText
+import org.futo.inputmethod.latin.kbfr.copyTimestamp
+import org.futo.inputmethod.latin.kbfr.readPrimaryClip
+import org.futo.inputmethod.latin.kbfr.remainingMs
 import org.futo.inputmethod.latin.settings.Settings
 import org.futo.inputmethod.latin.uix.actions.clipboard.ClipboardQuickClipsEnabled
 import org.futo.inputmethod.latin.uix.theme.Typography
@@ -97,25 +100,28 @@ data class QuickClipState(
     val texts: List<QuickClipItem>,
     val image: Uri?,
     val imageMimeTypes: List<String>,
-    val validUntil: Long,
     val isSensitive: Boolean,
+    val expiry: ClipboardExpiry? = null,
     val createdAt: Long = System.currentTimeMillis()
 )
 
-fun QuickClipState?.filterIfDismissed(): QuickClipState? = when {
-    this == null -> null
-    this.createdAt < QuickClip.timeOfDismissal -> null
-    else -> this
+internal fun QuickClipState.canActivate(dismissedAt: Long, wallTime: Long, elapsedTime: Long): Boolean =
+    createdAt >= dismissedAt && expiry?.remaining(wallTime, elapsedTime) != 0L
+
+internal fun QuickClipState.accessibleText(item: QuickClipItem): String? = item.text.takeUnless { isSensitive }
+
+fun QuickClipState?.filterIfDismissed(): QuickClipState? = this?.takeIf {
+    it.canActivate(QuickClip.timeOfDismissal, System.currentTimeMillis(), SystemClock.elapsedRealtime())
 }
 
 @Composable
-private fun QuickClipPill(icon: Painter, contentDescription: String, text: String?, uri: Uri?, onActivate: () -> Unit) {
+private fun QuickClipPill(icon: Painter, contentDescription: String, text: String?, uri: Uri?, onActivate: () -> Boolean) {
     Box(Modifier.fillMaxHeight().clickable {
         onActivate()
     }.padding(4.dp).clearAndSetSemantics {
         this.role = Role.Button
         this.contentDescription = contentDescription
-        this.onClick(action = { onActivate(); true })
+        this.onClick(action = onActivate)
     }) {
         Surface(
             color = LocalKeyboardScheme.current.keyboardContainer,
@@ -147,17 +153,6 @@ fun RowScope.QuickClipView(state: QuickClipState, dismiss: () -> Unit) {
     } else {
         null
     }
-    val context = LocalContext.current
-
-    val shouldObscure = if(!LocalInspectionMode.current) remember(state.isSensitive) {
-        if(state.isSensitive) {
-            AccessibilityUtils.init(context)
-            AccessibilityUtils.getInstance().shouldObscureInput()
-        } else {
-            false
-        }
-    } else state.isSensitive
-
     val view = LocalView.current
     LazyRow(Modifier.weight(1.0f)) {
         state.image?.let { uri ->
@@ -168,10 +163,10 @@ fun RowScope.QuickClipView(state: QuickClipState, dismiss: () -> Unit) {
                     text = null,
                     uri = uri
                 ) {
-                    manager!!.performHapticAndAudioFeedback(Constants.CODE_TAB, view)
-                    manager!!.typeUri(uri, state.imageMimeTypes)
-                    QuickClip.markQuickClipDismissed()
-                    dismiss()
+                    state.activate(dismiss) {
+                        manager!!.performHapticAndAudioFeedback(Constants.CODE_TAB, view)
+                        manager.typeUri(uri, state.imageMimeTypes)
+                    }
                 }
             }
         }
@@ -180,12 +175,8 @@ fun RowScope.QuickClipView(state: QuickClipState, dismiss: () -> Unit) {
             item {
                 QuickClipPill(
                     icon = painterResource(it.kind.icon),
-                    contentDescription = if(shouldObscure) {
-                        stringResource(it.kind.accessibilityDescription,
-                            stringResource(R.string.quick_clip_content_obscured))
-                    } else {
-                        stringResource(it.kind.accessibilityDescription, it.text)
-                    },
+                    contentDescription = stringResource(it.kind.accessibilityDescription,
+                        state.accessibleText(it) ?: stringResource(R.string.quick_clip_content_obscured)),
                     text = it.text.let { txt ->
                         when(it.kind) {
                             QuickClipKind.FullString -> if (txt.length > 12) txt.take(10) + "..." else txt
@@ -211,16 +202,27 @@ fun RowScope.QuickClipView(state: QuickClipState, dismiss: () -> Unit) {
                     },
                     uri = null
                 ) {
-                    manager!!.performHapticAndAudioFeedback(Constants.CODE_TAB, view)
-                    manager!!.typeText(it.text)
-                    // kbfr fork: a sensitive clip contaminates the field (spec R3)
-                    if(state.isSensitive) KbfrState.onSensitivePaste(it.text)
-                    QuickClip.markQuickClipDismissed()
-                    dismiss()
+                    state.activate(dismiss) {
+                        manager!!.performHapticAndAudioFeedback(Constants.CODE_TAB, view)
+                        manager.typeText(it.text)
+                        // kbfr fork: a sensitive clip contaminates the field (spec R3)
+                        if(state.isSensitive) KbfrState.onSensitivePaste(it.text)
+                    }
                 }
             }
         }
     }
+}
+
+private inline fun QuickClipState.activate(dismiss: () -> Unit, onActivate: () -> Unit): Boolean {
+    if (filterIfDismissed() == null) {
+        dismiss()
+        return false
+    }
+    onActivate()
+    QuickClip.markQuickClipDismissed()
+    dismiss()
+    return true
 }
 
 object QuickClip {
@@ -232,7 +234,7 @@ object QuickClip {
         timeOfDismissal = System.currentTimeMillis()
     }
 
-    private fun getStateForItem(validUntil: Long, mimeTypes: List<String>, item: ClipData.Item, isSensitive: Boolean): QuickClipState? {
+    private fun getStateForItem(expiry: ClipboardExpiry, timestamp: Long, mimeTypes: List<String>, item: ClipData.Item, isSensitive: Boolean): QuickClipState? {
         val texts = mutableListOf<QuickClipItem>()
         val currTexts = mutableSetOf<String>()
 
@@ -251,8 +253,9 @@ object QuickClip {
                 texts = listOf(QuickClipItem(QuickClipKind.FullString, text.toString(), 0)),
                 image = item.uri,
                 imageMimeTypes = mimeTypes,
-                validUntil = validUntil,
-                isSensitive = isSensitive
+                isSensitive = isSensitive,
+                expiry = expiry.takeIf { isSensitive },
+                createdAt = timestamp
             )
         }
 
@@ -279,63 +282,37 @@ object QuickClip {
             },
             image = item.uri,
             imageMimeTypes = mimeTypes,
-            validUntil = validUntil,
-            isSensitive = isSensitive
+            isSensitive = isSensitive,
+            expiry = expiry.takeIf { isSensitive },
+            createdAt = timestamp
         )
     }
 
     private val ClipDescription.mimeTypes: List<String>
         get() = (0 until mimeTypeCount).map { getMimeType(it) }.toList()
 
-    private var cachedPreviousItem: ClipData.Item? = null
-    private var cachedPreviousState: QuickClipState? = null
     fun getCurrentState(context: Context): QuickClipState? {
         if(Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+        val clipboardManager = context.getSystemService(ClipboardManager::class.java)
+        val clip = clipboardManager.readPrimaryClip()?.takeIf { it.itemCount > 0 } ?: return null
+        val observation = SensitiveClipboard.observe(context, clip, clip.clipboardText(context))
         if(context.getSetting(ClipboardQuickClipsEnabled) == false) return null
 
-        val clipboardManager =
-            context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val timestamp = clip.description.copyTimestamp ?: return null
+        val expiry = observation.expiry ?: SensitiveClipboard.expiryForTimestamp(timestamp) ?: return null
+        if(expiry.remainingMs() == 0L || timestamp < timeOfDismissal) return null
 
-        val clip = try {
-            clipboardManager.primaryClip
-        } catch(_: Exception) {
-            null
-        }
-        if(clip == null) return null
-
-        val firstItem = clip.getItemAt(0)
-        if(firstItem == null) return null
-
-        if(cachedPreviousItem == firstItem) return cachedPreviousState?.let {
-            if(it.validUntil < System.currentTimeMillis()) it else null
-        }
-
-        val description = clip.description
-        if(description == null) return null
-
-        val timestamp = description.timestamp
-
-        // Only display if copied within the last minute
-        val minimumTimeForQuickClip = System.currentTimeMillis() - (60L * 1000L)
-        if(timestamp < minimumTimeForQuickClip || timestamp < timeOfDismissal) return null
-
-        val isSensitive = clip?.description?.extras?.getBoolean(
-            ClipDescription.EXTRA_IS_SENSITIVE, false
-        ) == true
-                // kbfr fork: same rules as the clipboard history (spec 5.5)
-                || Settings.getInstance().current?.mInputAttributes?.mPrivacyPolicy?.clipboardSensitive == true
-                || firstItem.text?.let { ClipboardSensitivity.looksSensitive(it.toString()) } == true
+        val isSensitive = observation.sensitive ||
+            clip.description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true ||
+            Settings.getInstance().current?.mInputAttributes?.mPrivacyPolicy?.clipboardSensitive == true
 
         return getStateForItem(
-            // Valid for one minute
-            validUntil = System.currentTimeMillis() + (60L * 1000L),
-            item = firstItem,
-            mimeTypes = description.mimeTypes,
+            expiry = expiry,
+            timestamp = timestamp,
+            item = clip.getItemAt(0),
+            mimeTypes = clip.description.mimeTypes,
             isSensitive = isSensitive
-        ).also {
-            cachedPreviousItem = firstItem
-            cachedPreviousState = it
-        }
+        )
     }
 }
 
@@ -351,7 +328,6 @@ private fun PreviewQuickClips() {
             )),
             image = null,
             imageMimeTypes = emptyList(),
-            validUntil = 0L,
             isSensitive = false
         )) { }
     }

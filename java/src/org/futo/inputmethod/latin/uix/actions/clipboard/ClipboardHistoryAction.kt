@@ -1,6 +1,5 @@
 package org.futo.inputmethod.latin.uix.actions.clipboard
 
-import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.BitmapFactory
@@ -28,6 +27,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -61,31 +61,39 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
-import androidx.core.util.AtomicFile
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.lifecycle.LifecycleCoroutineScope
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.descriptors.SerialDescriptor
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
-import kotlinx.serialization.json.Json
+import okio.ByteString
+import okio.ByteString.Companion.encodeUtf8
+import okio.ByteString.Companion.toByteString
 import org.futo.inputmethod.latin.R
+import org.futo.inputmethod.latin.kbfr.ClipboardExpiry
 import org.futo.inputmethod.latin.kbfr.ClipboardSensitivity
 import org.futo.inputmethod.latin.kbfr.KbfrState
+import org.futo.inputmethod.latin.kbfr.SensitiveClipboard
+import org.futo.inputmethod.latin.kbfr.awaitExpiration
+import org.futo.inputmethod.latin.kbfr.clipboardText
+import org.futo.inputmethod.latin.kbfr.copyTimestamp
+import org.futo.inputmethod.latin.kbfr.readPrimaryClip
+import org.futo.inputmethod.latin.kbfr.remainingMs
 import org.futo.inputmethod.latin.settings.Settings
 import org.futo.inputmethod.latin.common.Constants
 import org.futo.inputmethod.latin.uix.Action
@@ -96,12 +104,10 @@ import org.futo.inputmethod.latin.uix.PersistentActionState
 import org.futo.inputmethod.latin.uix.PersistentStateInitialization
 import org.futo.inputmethod.latin.uix.QuickClip
 import org.futo.inputmethod.latin.uix.SettingsKey
-import org.futo.inputmethod.latin.uix.actions.BugViewerAction
 import org.futo.inputmethod.latin.uix.actions.PasteAction
 import org.futo.inputmethod.latin.uix.actions.fonttyper.SuperheroRenderer
 import org.futo.inputmethod.latin.uix.getSetting
 import org.futo.inputmethod.latin.uix.getSettingBlocking
-import org.futo.inputmethod.latin.uix.getUnlockedSetting
 import org.futo.inputmethod.latin.uix.isDirectBootUnlocked
 import org.futo.inputmethod.latin.uix.setSetting
 import org.futo.inputmethod.latin.uix.settings.ScrollableList
@@ -118,6 +124,7 @@ import org.futo.inputmethod.latin.uix.settings.userSettingDecorationOnly
 import org.futo.inputmethod.latin.uix.settings.userSettingToggleDataStore
 import org.futo.inputmethod.latin.uix.theme.Typography
 import java.io.File
+import java.security.SecureRandom
 
 val ClipboardHistoryEnabled = SettingsKey(
     booleanPreferencesKey("enableClipboardHistory"),
@@ -231,6 +238,7 @@ object ClipboardThumbCache {
 @Composable
 fun ClipboardEntryView(modifier: Modifier, clipboardEntry: ClipboardEntry, onPaste: (ClipboardEntry) -> Unit, onRemove: (ClipboardEntry) -> Unit, onPin: (ClipboardEntry) -> Unit, bitmapOverride: ImageBitmap? = null) {
     val context = LocalContext.current
+    val canTogglePin = remember(clipboardEntry) { clipboardEntry.pinned || clipboardEntry.canPin() }
 
     val bitmap = remember(clipboardEntry) {
         if(clipboardEntry.text == null && clipboardEntry.backingFile != null) {
@@ -262,7 +270,7 @@ fun ClipboardEntryView(modifier: Modifier, clipboardEntry: ClipboardEntry, onPas
             indication = ripple(),
             enabled = true,
             onClick = { onPaste(clipboardEntry) },
-            onLongClick = { onPin(clipboardEntry) }
+            onLongClick = if(canTogglePin) { { onPin(clipboardEntry) } } else null
         ).let {
             if(bitmap != null) {
                 val maxHeight = 120.dp
@@ -321,7 +329,7 @@ fun ClipboardEntryView(modifier: Modifier, clipboardEntry: ClipboardEntry, onPas
             Row(modifier = Modifier.padding(0.dp)) {
                 IconButton(onClick = {
                     onPin(clipboardEntry)
-                }, modifier = Modifier.size(32.dp)) {
+                }, modifier = Modifier.size(32.dp), enabled = canTogglePin) {
                     Icon(
                         painterResource(id = R.drawable.push_pin),
                         contentDescription = if(clipboardEntry.pinned) {
@@ -440,32 +448,37 @@ const val ClipboardFileName = "clipboard.json"
 val Context.clipboardFile get() = File(filesDir, ClipboardFileName)
 val Context.clipboardDir get() = File(filesDir, "clipboardfiles")
 
+// kbfr fork: saves finish in order even if the IME service is recreated while one is pending.
 @OptIn(ExperimentalCoroutinesApi::class)
-private val ClipboardIOContext = Dispatchers.IO.limitedParallelism(1)
+private val ClipboardStorageScope = CoroutineScope(Dispatchers.IO.limitedParallelism(1))
+
+// A failed revocation must survive IME service recreation. Keep only keyed fingerprints in RAM.
+private val pendingPinRevocations = mutableSetOf<ByteString>()
+private val pinFingerprintKey by lazy { ByteArray(32).also { SecureRandom().nextBytes(it) }.toByteString() }
+private fun pinFingerprint(text: String) = text.encodeUtf8().hmacSha256(pinFingerprintKey)
+private fun ClipboardEntry.hasPinFingerprint(fingerprints: Set<ByteString>): Boolean =
+    fingerprints.isNotEmpty() && text?.let { pinFingerprint(it) in fingerprints } == true
 
 class ClipboardHistoryManager(val context: Context, val coroutineScope: LifecycleCoroutineScope) : PersistentActionState {
-    var clipboardIOFailureReason = ""
     val clipboardIOFailure = mutableStateOf(false)
+    val pinsLoaded = mutableStateOf(false)
+    val savingPins = mutableStateOf(false)
 
     companion object {
-        val onClipboardImportedFlow = MutableSharedFlow<File>()
+        internal val onClipboardImportedFlow = MutableSharedFlow<List<ClipboardEntry>>()
     }
 
     private val clipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
 
-    // kbfr fork: the history lives in RAM only and holds text only (spec 5.5, R4). The files below
-    // are never written; they are only deleted, in case an older version or an import left them.
+    // kbfr fork: only explicit ordinary text pins have their own credential-protected file.
     val clipboardHistory = mutableStateListOf<ClipboardEntry>()
-
-    // Primary file
-    val clipboardFile = context.clipboardFile
-
-    // Backup in case primary gets corrupted somehow
-    val clipboardFileBak = File(context.filesDir, "$ClipboardFileName.backup")
-    val clipboardFileBakLegacy = File(context.filesDir, "$ClipboardFileName.bak")
-
-    // Temporary file used during saving, after writing we delete previous backup, move primary to backup, move swap to primary
-    val clipboardFileSwap = File(context.filesDir, "$ClipboardFileName.swap")
+    private val sensitiveEntryExpiries = mutableMapOf<String, ClipboardExpiry>()
+    private val pinStore by lazy {
+        check(!context.isDeviceProtectedStorage)
+        ClipboardPins(File(context.noBackupFilesDir, "clipboard-pins.json"))
+    }
+    private val pinLoad = Mutex()
+    private var pendingPinWrite: Job? = null
 
     private val screenshotHelper = ScreenshotHelper(context, coroutineScope, object : ScreenshotListener {
         override fun onScreenshotAdded(mime: String, uri: Uri) {
@@ -491,133 +504,72 @@ class ClipboardHistoryManager(val context: Context, val coroutineScope: Lifecycl
         loadClipboard()
     }
 
-    // kbfr fork: counts the clipboard changes this keyboard has seen (spec 5.5, see expireSensitiveClip)
-    private var clipChanges = 0
+    private val primaryClipChangedListener = ClipboardManager.OnPrimaryClipChangedListener {
+        val clip = clipboardManager.readPrimaryClip() ?: return@OnPrimaryClipChangedListener
+        val text = clip.clipboardText(context)
+        val observation = SensitiveClipboard.observe(context, clip, text, copiedInSensitiveField =
+            Settings.getInstance().current?.mInputAttributes?.mPrivacyPolicy?.clipboardSensitive == true,
+            fromChange = true)
+        if (text.isNullOrEmpty()) return@OnPrimaryClipChangedListener
 
-    private val primaryClipChangedListener = object : ClipboardManager.OnPrimaryClipChangedListener {
-            override fun onPrimaryClipChanged() {
-                clipChanges++
-                val clip = try {
-                    clipboardManager.primaryClip
-                } catch(_: Exception) {
-                    null
-                }
-
-                val uri = clip?.getItemAt(0)?.uri
-                val mimeTypes = List(clip?.description?.mimeTypeCount ?: 0) {
-                    clip?.description?.getMimeType(it)
-                }.filterNotNull()
-
-                // Text is only possible if no URI is specified, or a text mimetype is specified
-                var textChrSeq = if(uri == null || mimeTypes.any { it.startsWith("text/") }){
-                    clip?.getItemAt(0)?.coerceToText(context)
-                } else null
-
-                // Ignore massive entries
-                if(textChrSeq != null && textChrSeq.length > 500_000) {
-                    textChrSeq = null
-                }
-
-                // kbfr fork: text only, images are not kept
-                val text = textChrSeq?.toString() ?: return
-
-                // kbfr fork: sensitive clips (spec 5.5) expire even with the history turned off, so
-                // the system clipboard is cleared anyway. "Copied in a blocked context" is judged by
-                // the field the keyboard is serving when the copy happens.
-                val isSensitive = clip?.description?.extras?.getBoolean(
-                    ClipDescription.EXTRA_IS_SENSITIVE, false
-                ) == true
-                        || Settings.getInstance().current?.mInputAttributes?.mPrivacyPolicy?.clipboardSensitive == true
-                        || ClipboardSensitivity.looksSensitive(text)
-                if(isSensitive) expireSensitiveClip(text)
-
-                if (!context.getSettingBlocking(ClipboardHistoryEnabled)) return
-
-                val timestamp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    clip?.description?.timestamp
-                } else {
-                    null
-                } ?: System.currentTimeMillis()
-
-                val isAlreadyPinned = clipboardHistory.firstOrNull {
-                    (it.text != null && it.text == text) && it.pinned
-                }?.pinned == true
-
-                clipboardHistory.removeAll { it.text != null && it.text == text }
-
-                val newEntry = ClipboardEntry(
-                    timestamp = timestamp,
-                    pinned = isAlreadyPinned,
-                    text = text,
-                    uri = null,
-                    mimeTypes = mimeTypes,
-                    sensitive = isSensitive,
-                )
-                clipboardHistory.add(newEntry)
-            }
+        val newEntry = ClipboardEntry(
+            timestamp = clip.description.copyTimestamp ?: System.currentTimeMillis(),
+            pinned = false,
+            text = text,
+            uri = null,
+            mimeTypes = List(clip.description.mimeTypeCount) { clip.description.getMimeType(it) },
+            sensitive = observation.sensitive,
+        )
+        val expiry = observation.expiry
+        val shouldRecord = context.getSettingBlocking(ClipboardHistoryEnabled) &&
+            (!newEntry.sensitive || (expiry != null && expiry.remainingMs() > 0L))
+        val pinChanged = clipboardHistory.recordClipboardCopy(newEntry, shouldRecord)
+        if (shouldRecord && newEntry.sensitive && expiry != null) expireSensitiveClip(text, expiry)
+        if(newEntry.sensitive && (pinChanged || !pinsLoaded.value || clipboardIOFailure.value)) {
+            pendingPinRevocations.add(pinFingerprint(text))
+            val invalidated = pendingPinRevocations.toSet()
+            writePins(invalidated) { removeSensitivePins(invalidated) }
+        } else if(pinChanged) {
+            saveClipboard()
         }
+    }
 
-    // kbfr fork: after a fixed 60 s a sensitive clip leaves the history, and the system clipboard is
-    // cleared too if it still holds that clip (spec 5.5). Meanwhile a Ctrl+V of it contaminates the
-    // field (R3); finally, so the text does not outlive its 60 s if the scope is cancelled.
-    private fun expireSensitiveClip(text: String) {
-        KbfrState.addLiveSensitiveClip(text)
-        val change = clipChanges
+    private fun expireSensitiveClip(text: String, expiry: ClipboardExpiry) {
+        if (sensitiveEntryExpiries.put(text, expiry) === expiry) return
         coroutineScope.launch {
-            try {
-                delay(ClipboardSensitivity.SENSITIVE_TTL_MS)
-            } finally {
-                KbfrState.removeLiveSensitiveClip(text)
-            }
-            clipboardHistory.removeAll { it.sensitive && it.text == text }
-
-            if(Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                val current = try {
-                    clipboardManager.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-                } catch(_: Exception) {
-                    null
-                }
-                // A sensitive clip once outlived its 60 s on one phone, which only a failed or empty read
-                // explains: then the clip is still this one if nothing was copied since.
-                if(current == text || (current == null && clipChanges == change)) {
-                    try {
-                        clipboardManager.clearPrimaryClip()
-                        QuickClip.markQuickClipDismissed()
-                    } catch(_: Exception) { }
-                }
+            expiry.awaitExpiration()
+            if (sensitiveEntryExpiries[text] === expiry) {
+                sensitiveEntryExpiries.remove(text)
+                clipboardHistory.removeAll { it.sensitive && it.text == text }
             }
         }
     }
 
+    fun canPaste(item: ClipboardEntry): Boolean = !item.sensitive ||
+        item.text?.let { (sensitiveEntryExpiries[it]?.remainingMs() ?: 0L) > 0L } == true
+
     init {
+        clipboardManager.addPrimaryClipChangedListener(primaryClipChangedListener)
+        coroutineScope.launch { loadClipboard() }
         coroutineScope.launch {
-            loadClipboard()
-
-            withContext(Dispatchers.Main) {
-                clipboardManager.addPrimaryClipChangedListener(primaryClipChangedListener)
-            }
-
-            onClipboardImportedFlow.collectLatest {
-                coroutineScope.ensureActive()
+            onClipboardImportedFlow.collect {
+                loadClipboard()
                 onClipboardImported(it)
             }
         }
     }
 
-    private suspend fun onClipboardImported(file: File) {
-        migrateLegacyClipboardBak()
-        // kbfr fork: an imported backup goes into RAM (text items only) and its files are deleted
-        val data = decodeFile(file).filter { it.text != null }.map {
-            // Restore all saved items
-            it.copy(timestamp = System.currentTimeMillis())
+    private fun onClipboardImported(imported: List<ClipboardEntry>) {
+        val updated = mergeImportedClipboard(clipboardHistory, imported, System.currentTimeMillis(), SensitiveClipboard::isLive)
+        clipboardHistory.clear()
+        clipboardHistory.addAll(updated)
+        for(entry in updated) {
+            if(entry.sensitive) entry.text?.let {
+                val expiry = SensitiveClipboard.expiryForTimestamp(entry.timestamp) ?: return@let
+                SensitiveClipboard.trackText(it, expiry)
+                expireSensitiveClip(it, expiry)
+            }
         }
-
-        withContext(Dispatchers.Main) {
-            clipboardHistory.clear()
-            clipboardHistory.addAll(data)
-        }
-
-        withContext(ClipboardIOContext) { deleteClipboard() }
     }
 
     suspend fun pruneOldItems() = withContext(Dispatchers.Main) {
@@ -685,45 +637,80 @@ class ClipboardHistoryManager(val context: Context, val coroutineScope: Lifecycl
         }
     }
 
-    private fun migrateLegacyClipboardBak() {
-        // AtomicFile interprets a (filename + ".bak") file entirely differently, we
-        // need to make sure it's gone before any AtomicFile operations.
-        if(clipboardFileBakLegacy.exists()) { clipboardFileBakLegacy.renameTo(clipboardFileBak) }
+    private fun ClipboardPins.removeSensitivePins(fingerprints: Set<ByteString>): List<ClipboardEntry> {
+        val pins = read()
+        val retained = pins.filterNot { it.hasPinFingerprint(fingerprints) }
+        if(retained.size != pins.size) write(retained)
+        return retained
     }
 
-    // kbfr fork: nothing is ever written to disk (spec R4); the call sites stay as in FUTO.
-    internal fun saveClipboard(): Job? = null
+    private fun writePins(revocations: Set<ByteString>, operation: ClipboardPins.() -> Unit) {
+        if(!context.isDirectBootUnlocked) return
+        savingPins.value = true
+        val write = ClipboardStorageScope.async { runCatching { pinStore.operation() } }
+        pendingPinWrite = write
+        coroutineScope.launch {
+            val result = write.await()
+            if(result.isSuccess) pendingPinRevocations.removeAll(revocations)
+            if(pendingPinWrite === write) {
+                clipboardIOFailure.value = result.isFailure
+                savingPins.value = false
+            }
+        }
+    }
+
+    private fun saveClipboard() {
+        if(!pinsLoaded.value) return
+        val invalidated = pendingPinRevocations.toSet()
+        val snapshot = clipboardHistory.filter { it.pinned && !it.hasPinFingerprint(invalidated) }
+        writePins(invalidated) { write(snapshot) }
+    }
+
+    fun retryClipboard() {
+        if(pinsLoaded.value) saveClipboard() else coroutineScope.launch { loadClipboard() }
+    }
 
     fun deleteClipboard() {
-        listOf(clipboardFile, clipboardFileSwap, clipboardFileBak, clipboardFileBakLegacy).forEach {
-            if(it.exists()) it.delete()
-        }
-        context.clipboardDir.deleteRecursively()
+        clipboardHistory.clear()
+        writePins(pendingPinRevocations.toSet()) { write(emptyList()) }
+        if(!pinsLoaded.value) coroutineScope.launch { loadClipboard() }
     }
 
-    private fun decodeData(data: ByteArray): List<ClipboardEntry> =
-        Json.decodeFromString<List<ClipboardEntry>>(data.decodeToString())
-
-    private fun decodeFile(file: File): List<ClipboardEntry> =
-        decodeData(AtomicFile(file).readFully())
-
-    // kbfr fork: nothing is read from disk; files an older version or an import left are deleted.
-    private suspend fun loadClipboard() = withContext(ClipboardIOContext) {
-        if(!context.isDirectBootUnlocked) return@withContext
-        deleteClipboard()
+    private suspend fun loadClipboard() = pinLoad.withLock {
+        if(!context.isDirectBootUnlocked || pinsLoaded.value) return@withLock
+        val invalidated = pendingPinRevocations.toSet()
+        val restored = ClipboardStorageScope.async {
+            runCatching {
+                // kbfr fork: superseded files have no record of explicit local pin consent.
+                listOf("", ".swap", ".backup", ".bak", ".new").forEach { suffix ->
+                    File(context.filesDir, ClipboardFileName + suffix).delete()
+                }
+                context.clipboardDir.deleteRecursively()
+                if(invalidated.isEmpty()) pinStore.read() else pinStore.removeSensitivePins(invalidated)
+            }
+        }.await()
+        clipboardIOFailure.value = restored.isFailure
+        restored.getOrNull()?.let { pins ->
+            val safePins = pins.filterNot { it.hasPinFingerprint(pendingPinRevocations) }
+            val savedTexts = safePins.map { it.text }.toHashSet()
+            clipboardHistory.removeAll { it.text in savedTexts }
+            clipboardHistory.addAll(0, safePins)
+            pendingPinRevocations.removeAll(invalidated)
+            pinsLoaded.value = true
+        }
     }
 
     fun onPaste(item: ClipboardEntry) {
-        val itemPos = clipboardHistory.indexOf(item).coerceAtLeast(0)
-        clipboardHistory.removeAll { it == item }
-        clipboardHistory.add(itemPos, item.copy(timestamp = System.currentTimeMillis()))
-
-        saveClipboard()
+        val itemPos = clipboardHistory.indexOf(item)
+        if(itemPos >= 0) {
+            clipboardHistory[itemPos] = item.copy(timestamp = System.currentTimeMillis())
+        }
     }
 
     fun onTogglePin(item: ClipboardEntry) {
-        var itemPos = clipboardHistory.indexOf(item).coerceAtLeast(0)
-        clipboardHistory.removeAll { it == item }
+        var itemPos = clipboardHistory.indexOf(item)
+        if(!pinsLoaded.value || itemPos < 0 || (!item.pinned && !item.canPin())) return
+        clipboardHistory.removeAt(itemPos)
 
         if(context.getSetting(ClipboardShowPinnedOnTop)) {
             // With this setting, unpinning can cause the position to dramatically change, so it's
@@ -745,7 +732,18 @@ class ClipboardHistoryManager(val context: Context, val coroutineScope: Lifecycl
         saveClipboard()
     }
 
+    fun onUnpinAll() {
+        val now = System.currentTimeMillis()
+        clipboardHistory.indices.forEach { index ->
+            val entry = clipboardHistory[index]
+            if(entry.pinned) clipboardHistory[index] = entry.copy(pinned = false, timestamp = now)
+        }
+        saveClipboard()
+    }
+
     fun onRemove(item: ClipboardEntry) {
+        if(!clipboardHistory.remove(item)) return
+        if(item.pinned) saveClipboard()
         // Clear the clipboard if the item being removed is the current one
         if(Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             // TODO: URI
@@ -756,16 +754,12 @@ class ClipboardHistoryManager(val context: Context, val coroutineScope: Lifecycl
                     clipboardManager.clearPrimaryClip()
                     QuickClip.markQuickClipDismissed()
                 }
-            } catch(e: Exception) {
-                e.printStackTrace()
-            }
+            } catch(_: Exception) { }
         }
-        clipboardHistory.removeAll { it == item }
-        saveClipboard()
     }
 
     override suspend fun cleanUp() {
-        saveClipboard()?.join()
+        pendingPinWrite?.join()
     }
 
     override fun close() {
@@ -827,7 +821,7 @@ val ClipboardHistoryAction = Action(
                 val clipboardHistory = useDataStore(ClipboardHistoryEnabled, blocking = true)
                 if(!clipboardHistory.value) return
 
-                if(unlocked
+                if(unlocked && clipboardHistoryManager.pinsLoaded.value && !clipboardHistoryManager.savingPins.value
                     && !clipboardHistoryManager.clipboardIOFailure.value
                 ) {
                     IconButton(onClick = {
@@ -858,11 +852,7 @@ val ClipboardHistoryAction = Action(
                                 listOf(
                                     DialogRequestItem(resources.getString(R.string.action_clipboard_manager_cancel_action_button)) {},
                                     DialogRequestItem(resources.getString(R.string.action_clipboard_manager_unpin_all_items_button)) {
-                                        clipboardHistoryManager.clipboardHistory.toList().forEach {
-                                            if (it.pinned) {
-                                                clipboardHistoryManager.onTogglePin(it)
-                                            }
-                                        }
+                                        clipboardHistoryManager.onUnpinAll()
                                     },
                                 ),
                                 {}
@@ -906,22 +896,15 @@ val ClipboardHistoryAction = Action(
                             ParagraphText(stringResource(R.string.action_clipboard_manager_error_device_locked_text))
                         }
                     }
+                } else if(clipboardHistoryManager.savingPins.value) {
+                    CircularProgressIndicator(modifier = Modifier.padding(16.dp))
                 } else if(clipboardHistoryManager.clipboardIOFailure.value) {
                     ScrollableList {
                         PaymentSurface(isPrimary = true) {
                             PaymentSurfaceHeading(title = stringResource(R.string.action_clipboard_manager_error_general_title))
-                            ParagraphText(
-                                stringResource(
-                                    R.string.action_clipboard_manager_error_general_text,
-                                    clipboardHistoryManager.clipboardIOFailureReason
-                                ))
+                            ParagraphText(stringResource(R.string.kbfr_clipboard_pins_io_error))
                             Button(onClick = {
-                                manager.activateAction(BugViewerAction)
-                            }, modifier = Modifier.fillMaxWidth()) {
-                                Text(stringResource(R.string.action_clipboard_manager_inspect_error_via_bugs_action))
-                            }
-                            Button(onClick = {
-                                clipboardHistoryManager.saveClipboard()
+                                clipboardHistoryManager.retryClipboard()
                             }, modifier = Modifier.fillMaxWidth()) {
                                 Text(stringResource(R.string.action_clipboard_manager_retry_saving_loading))
                             }
@@ -931,7 +914,6 @@ val ClipboardHistoryAction = Action(
                                         listOf(
                                             DialogRequestItem(resources.getString(R.string.action_clipboard_manager_cancel_action_button)) {},
                                             DialogRequestItem(resources.getString(R.string.action_clipboard_manager_delete_corrupted_clipboard_button)) {
-                                                clipboardHistoryManager.clipboardIOFailure.value = false
                                                 clipboardHistory.setValue(false)
                                                 clipboardHistoryManager.deleteClipboard()
                                             },
@@ -946,11 +928,12 @@ val ClipboardHistoryAction = Action(
                             }
                         }
                     }
+                } else if(!clipboardHistoryManager.pinsLoaded.value) {
+                    CircularProgressIndicator(modifier = Modifier.padding(16.dp))
                 } else if(!clipboardHistory.value) {
                     ScrollableList {
                         PaymentSurface(isPrimary = true) {
                             PaymentSurfaceHeading(title = stringResource(R.string.action_clipboard_manager_error_clipboard_history_disabled_title))
-                            // kbfr fork: hours instead of days, and says the history is RAM-only
                             ParagraphText(stringResource(R.string.kbfr_clipboard_history_disabled_text,
                                     context.getSetting(ClipboardHistoryItemsToKeep),
                                     context.getSetting(ClipboardHistoryTimeToKeep)
@@ -1040,7 +1023,8 @@ val ClipboardHistoryAction = Action(
                                 val entry = clipboardList[i]
                                 ClipboardEntryView(
                                     modifier = Modifier.animateItem(),
-                                    clipboardEntry = entry, onPaste = {
+                                    clipboardEntry = entry, onPaste = paste@{
+                                        if (!clipboardHistoryManager.canPaste(it)) return@paste
                                         if(it.text != null) {
                                             manager.typeText(it.text)
                                             // kbfr fork: a sensitive clip contaminates the field (spec R3)
@@ -1117,7 +1101,7 @@ val ClipboardHistoryAction = Action(
                 setting = ClipboardHistoryEnabled
             ).copy(searchTags = R.string.typing_settings_enable_clipboard_history_tags),
 
-            // kbfr fork: no "save images" / "save screenshots": the history keeps text only, in RAM
+            // kbfr fork: no "save images" / "save screenshots": the history keeps text only
             UserSetting(
                 name = R.string.action_clipboard_manager_settings_maximum_clips,
                 component = {
@@ -1147,6 +1131,7 @@ val ClipboardHistoryAction = Action(
             ),
 
             // kbfr fork: no "save sensitive clips": they are always kept masked for 60 s (spec 5.5)
+            userSettingDecorationOnly { Tip(stringResource(R.string.kbfr_clipboard_pins_tip)) },
             userSettingDecorationOnly { Tip(stringResource(R.string.kbfr_sensitive_clips_fixed)) },
 
             userSettingToggleDataStore(

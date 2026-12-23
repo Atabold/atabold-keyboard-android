@@ -8,7 +8,7 @@
 ## What this fork changes
 
 - **Toolbar actions:** Corriger, Améliorer, Traduire, Format, Warm up and Online. They correct, rephrase, translate and format what you are typing, through a backend that you host yourself.
-- **Privacy rules written into the code:** online features and learning only in a fixed list of apps, never in password or code fields, no backups, no logs in release builds, a clipboard history that lives in memory only.
+- **Privacy rules written into the code:** online features and learning only in a fixed list of apps, never in password or code fields, no backups and no logs in release builds. Only non-sensitive clipboard text you explicitly pin survives a restart.
 - **Signed requests:** every request is signed with a key that lives in the Android Keystore, so only your registered phone can use your backend.
 - **Branding and settings:** renamed (the app is called Clavier Atabold on the phone), its own application ID (it installs next to FUTO Keyboard), a "Correction & privacy" settings page, and an "About this fork" notice.
 

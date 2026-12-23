@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- kbfr fork: strings of the fork's own features. English here, Italian in values-it. -->
 <resources>
-    <string name="kbfr_clipboard_history_disabled_text" translatable="false">To save clipboard items, you can enable clipboard history. It keeps up to %1$s items for %2$s hours (pinned items are exempt), in memory only: they are gone when the keyboard restarts. Sensitive items are masked and removed after 60 seconds.</string>
+    <string name="kbfr_clipboard_history_disabled_text" translatable="false">Enable clipboard history to keep up to %1$s unpinned items in memory for %2$s hours. Pinned text stays on this device until you unpin or delete it. Sensitive items are masked and removed after 60 seconds.</string>
+    <string name="kbfr_clipboard_pins_tip">Pinned text stays on this device when the keyboard or phone restarts. Unpin or delete an item to remove its saved copy.</string>
+    <string name="kbfr_clipboard_pins_io_error">The keyboard could not load or save your pinned text. Try again or delete the clipboard history.</string>
 
     <string name="kbfr_settings_title">Correction &amp; privacy</string>
     <string name="kbfr_connection_title">Connection</string>

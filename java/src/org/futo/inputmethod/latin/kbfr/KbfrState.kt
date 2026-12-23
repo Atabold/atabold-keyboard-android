@@ -49,10 +49,6 @@ object KbfrState {
 
     private var fieldKey: String? = null
 
-    // Sensitive clips during their 60 s (spec 5.5), so a Ctrl+V paste of one is recognised. A list,
-    // not a set: the same text copied twice has two timers. Main thread only.
-    private val liveSensitiveClips = ArrayList<String>()
-
     fun onInputStarted(editorInfo: EditorInfo?, ic: InputConnection?) {
         policy = PrivacyPolicy.evaluate(editorInfo?.packageName, editorInfo?.inputType ?: 0, editorInfo?.imeOptions ?: 0)
         // Undo lasts until the user moves to another field; a restart of the same field keeps it.
@@ -78,23 +74,12 @@ object KbfrState {
         contaminated = pasted.foundIn(field.text)
     }
 
-    fun addLiveSensitiveClip(text: String) {
-        liveSensitiveClips += text
-    }
-
-    fun removeLiveSensitiveClip(text: String) {
-        liveSensitiveClips.remove(text)
-    }
-
     // Ctrl+V from the keyboard (Paste action, text-edit panel) pastes the system clipboard.
     fun onClipboardPaste(context: Context) {
-        if (liveSensitiveClips.isEmpty()) return
-        val text = try {
-            context.getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
-        } catch (_: Exception) {
-            null
-        }
-        if (text != null && text in liveSensitiveClips) onSensitivePaste(text)
+        val clip = context.getSystemService(ClipboardManager::class.java).readPrimaryClip() ?: return
+        val text = clip.clipboardText(context) ?: return
+        val observation = SensitiveClipboard.observe(context, clip, text)
+        if (observation.sensitive) onSensitivePaste(text)
     }
 
     // Emptying the field lifts the lock at once: only then is the cursor at 0 with no text on either

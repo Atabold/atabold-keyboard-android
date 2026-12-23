@@ -94,14 +94,18 @@ import androidx.compose.ui.unit.coerceAtLeast
 import androidx.compose.ui.unit.dp
 import androidx.core.view.inputmethod.InputConnectionCompat
 import androidx.core.view.inputmethod.InputContentInfoCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleCoroutineScope
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.NavHostController
 import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import org.futo.inputmethod.latin.kbfr.awaitExpiration
 import org.futo.inputmethod.accessibility.AccessibilityUtils
 import org.futo.inputmethod.engine.ExpandableSuggestionBarConfiguration
 import org.futo.inputmethod.engine.IMEInterface
@@ -747,7 +751,7 @@ class UixManager(private val latinIME: LatinIME) {
                         if(!inlineStuffHiddenByTyping.value) quickClipState.value.filterIfDismissed()
                             else null
                     },
-                    onQuickClipDismiss = { quickClipState.value = null },
+                    onQuickClipDismiss = ::dismissQuickClips,
                     needToUseExpandableSuggestionUi = needToUseExpandableSuggestionUi,
                     loading = latinIME.imeManager.isImeLoading()
                 )
@@ -1557,6 +1561,10 @@ class UixManager(private val latinIME: LatinIME) {
 
         isActionsExpanded.value = latinIME.getSettingBlocking(ActionBarExpanded)
 
+        latinIME.lifecycleScope.launch {
+            latinIME.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) { refreshQuickClips() }
+        }
+
         latinIME.lifecycleScope.launch(Dispatchers.Main) {
             WindowInfoTracker.getOrCreate(latinIME).windowLayoutInfo(latinIME).collect {
                 foldingOptions.value = FoldingOptions(it.displayFeatures.filterIsInstance<FoldingFeature>().firstOrNull())
@@ -1618,7 +1626,26 @@ class UixManager(private val latinIME: LatinIME) {
     }
 
     private val quickClipState: MutableState<QuickClipState?> = mutableStateOf(null)
-    fun dismissQuickClips() { quickClipState.value = null }
+    private var quickClipExpiry: Job? = null
+
+    fun dismissQuickClips() {
+        quickClipExpiry?.cancel()
+        quickClipExpiry = null
+        quickClipState.value = null
+    }
+
+    private fun refreshQuickClips() {
+        dismissQuickClips()
+        val state = QuickClip.getCurrentState(latinIME) ?: return
+        quickClipState.value = state
+        quickClipExpiry = state.expiry?.let { expiry ->
+            latinIME.lifecycleScope.launch {
+                expiry.awaitExpiration()
+                if (quickClipState.value === state) quickClipState.value = null
+            }
+        }
+    }
+
     fun inputStarted(editorInfo: EditorInfo?) {
         try {
             checkIfDictInstalled()
@@ -1641,11 +1668,12 @@ class UixManager(private val latinIME: LatinIME) {
             onActionActivated(BugViewerAction)
         }
 
-        quickClipState.value = QuickClip.getCurrentState(latinIME)
+        refreshQuickClips()
         floatingPreeditEditing.value = false
     }
 
     fun onInputFinishing() {
+        dismissQuickClips()
         closeActionWindow()
         languageSwitcherDialog?.dismiss()
         isShowingActionEditor.value = false
@@ -1693,6 +1721,7 @@ class UixManager(private val latinIME: LatinIME) {
     }
 
     fun onDestroy() {
+        dismissQuickClips()
         closeActionWindow()
         persistentStates.values.filterNotNull().forEach {
             it.close()
